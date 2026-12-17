@@ -35,10 +35,32 @@ The labels are what make 1 and 2 possible: the code that deletes a user's data i
 
 ### How it works, in short
 
-1. **Label.** Every table says what happens to a user's rows. In tables linked to a user, each column says whether it is personal data. The labels sit next to the columns, in SQLAlchemy's `info` dict.
+1. **Label.** Every table says what happens to a user's rows, with a `__user_data__` attribute on its model. In tables linked to a user, each column says whether it is personal data. The column labels sit next to the columns, in SQLAlchemy's `info` dict.
 2. **Check.** When the app starts, `invenio-accounts` follows the foreign keys from `accounts_user` and finds every table linked to a user. A missing label is reported, so a developer can't forget one.
 3. **Generate.** From the labels, the app builds the DELETE and UPDATE statements that remove one user's data. Nobody writes them by hand.
-4. **Run.** When a user or an admin confirms, a background task runs those statements in one transaction. Then it rebuilds the user's search documents and cleans the audit logs.
+4. **Run.** When a user or an admin confirms, a background task runs the deletion in steps: it saves the ids of every row it will touch, removes the user's search documents, runs the SQL in one transaction, and reindexes what is left. Each step is saved in a table, so a deletion that crashes is retried from where it stopped.
+
+### Proof of concept
+
+Everything in this design runs in a proof of concept: **[ciurana-life/user-deletion-poc](https://github.com/ciurana-life/user-deletion-poc/tree/opensearch)** (branch `opensearch`). It is a small Flask and SQLAlchemy app, the same stack as Invenio, with small stand-ins for the Invenio packages involved.
+
+```bash
+git clone -b opensearch https://github.com/ciurana-life/user-deletion-poc
+cd user-deletion-poc
+docker compose up -d   # OpenSearch on port 19200. Without it, the search tests are skipped.
+uv run pytest
+```
+
+| Folder | Plays the role of | What to look at |
+|---|---|---|
+| `poc/user_data/` | `invenio-accounts` | Labels and the startup check (`common.py`, `prevention.py`, `events.py`), the generated SQL (`policy.py`), the deletion steps and retries (`deletion.py`, `models.py`), blockers (`blockers.py`) |
+| `audit_logs/` | `invenio-audit-logs` | Labelled schemas and the UPDATE that cleans the audit logs |
+| `search/` | `invenio-indexer`, `invenio-search` | Reindexing after a deletion, and indexes written directly (`direct_indexes.py`) |
+| `oauth2server/` | `invenio-oauth2server` | The OAuth application blocker |
+| `poc/models.py`, `poc/related_data_models.py` | Any module | Example labelled models: users, posts, comments, thumbnails |
+| `tests/` | | One test per rule in this RFC |
+
+A second branch, [`central-spec`](https://github.com/ciurana-life/user-deletion-poc/tree/central-spec), runs the same design with every label in one file instead of next to the code. See [Alternatives](#Alternatives).
 
 ### Words used in this RFC
 
@@ -46,7 +68,7 @@ The labels are what make 1 and 2 possible: the code that deletes a user's data i
 |---|---|
 | Personal data | Any information relating to an identified or identifiable natural person. ([GDPR](https://eur-lex.europa.eu/legal-content/EN/TXT/HTML/?uri=CELEX:02016R0679-20160504#art_4.tit_1)) |
 | FK | Foreign key. A column that points to a row of another table, for example `user_id` pointing to `accounts_user.id`. |
-| Policy | What happens to a table's rows when their user is deleted: `none`, `anonymize` or `delete`. Set once per table. |
+| Policy | What happens to a table's rows when their user is deleted: `none`, `anonymize` or `delete`. Set once per table, with `__user_data__`. |
 | Label | What happens to one column: `ref`, `scrub` or `keep`. |
 | Anonymize | Keep the row, but empty its personal columns. |
 | Scrub | Set a column to NULL. |
@@ -62,11 +84,14 @@ On the user side we have 2 new sections on his profile, one for downloading pers
 Clicking "Delete account" shows a summary of the data that will be deleted, and a button to allow the user the download of all his personal data:
 ![](0115/download-data-1-deletion-summary.png)
 
-If the user can't delete their account right now, we tell them why. There are 2 checks (blockers) before deleting:
+If the user can't delete their account right now, we tell them why. There are 3 checks (blockers) before deleting:
 1. They own no published records that are older than 30 days.
 2. They are not the only owner of a community.
+3. They own no OAuth application that other users have authorized.
 
 ![](0115/03-deletion-blocked.png)
+
+The OAuth application blocker exists because an application can't be deleted without hurting its users. In `invenio-oauth2server`, `oauth2server_token.client_id` has `ondelete="CASCADE"`: deleting the application deletes the tokens of every user who authorized it, and their integrations stop working without warning. So the owner deletes the application first, on the "Applications" settings page, and its users can see it go. The message names the applications, for example: "You own OAuth applications that other users use: Lab sync. Delete them first in Applications settings." Applications that only the owner uses (and personal access tokens) don't block. They are deleted with the account.
 
 Records younger than 30 days don't block the deletion and don't need to be transferred to another user. They are tombstoned, like a record an admin removes. The 30 days can be changed with `RDM_USER_DELETION_RECORD_AGE_DAYS`.
 
@@ -99,6 +124,7 @@ GET   /api/users/me/personal-data     → runs a background task that collects a
 |---|---|
 | The account row (`accounts_user`) | Kept, with email, username, name and affiliations emptied. Other rows still point to it, so it can't go. |
 | Login history, sessions (database and Redis), linked accounts (ORCID, GitHub...), tokens | Deleted. |
+| OAuth applications the user owns | Deleted, with their tokens. If other users have authorized one of them, the deletion is blocked. |
 | Comments and request history | Kept. Shown as "Deleted user". |
 | Published records younger than 30 days | Tombstoned. |
 | Published records older than 30 days | Block the deletion until they are dealt with. |
@@ -122,9 +148,17 @@ GET   /api/users/me/personal-data     → runs a background task that collects a
 | `anonymize` | The user's rows stay. Personal columns are emptied. |
 | `delete` | The user's rows are removed. |
 
+The policy is a class attribute on the model:
+
 ```python
-__table_args__ = {"info": {"user_data": "anonymize"}}
+class Post(db.Model):
+    __tablename__ = "posts"
+    __user_data__ = "anonymize"
 ```
+
+`__user_data__` is our own attribute, not part of SQLAlchemy. At startup, `invenio-accounts` reads it from each model and copies it into the table's `info`, so the rest of the code doesn't depend on how a model declares it. It is also kept apart from `__table_args__`, which many models already use for indexes and constraints, often as a tuple (for example `oauth2server_token`).
+
+Only the class that sets `__user_data__` counts, not its subclasses: a subclass with its own table sets its own. A table made with `db.Table(...)` has no class, so it sets the policy on the table: `db.Table("user_groups", ..., info={"user_data": "delete"})`.
 
 #### Columns: the label
 
@@ -159,7 +193,90 @@ email = db.Column(
 
 #### JSON
 
-Keys inside JSON columns are labelled on the schema that writes them: the marshmallow field `metadata`, or a keyword in the JSONSchema. Open fields (`Dict`, `Raw`, JSON without a schema) get one label for the whole value, never labels inside it.
+A JSON column gets one label for the whole value, like any other column. Keys inside the JSON are never labelled one by one:
+
+| Column `info` | What the deletion does |
+|---|---|
+| `{"user_data": "keep"}` | Nothing. |
+| `{"user_data": "scrub"}` | Sets the whole value to NULL. |
+| `{"user_data": "scrub", "scrub_function": f}` | Calls `f(value)` and saves what it returns. See [Custom strategy](#custom-strategy-a-scrub-function). |
+
+#### Custom strategy: a scrub function
+
+When only part of a JSON value is personal, the column gets a `scrub_function`. The function receives the column's value for one row and returns the value to keep. It decides what goes: one key, a key inside every item of a list, or anything else.
+
+For example, `accounts_user` has two JSON columns. All of `profile` is personal, so it is set to NULL. In `preferences`, only the timezone is personal:
+
+```python
+# invenio_accounts/models.py
+def scrub_preferences(preferences):
+    """Return the user's preferences without the timezone.
+
+    For example:
+        {"visibility": "public", "locale": "en", "timezone": "Europe/Zurich"}
+        -> {"visibility": "public", "locale": "en"}
+    """
+    if not preferences:
+        return preferences
+
+    scrubbed = dict(preferences)
+    scrubbed.pop("timezone", None)
+    return scrubbed
+
+
+class User(db.Model):
+    __tablename__ = "accounts_user"
+
+    # {"full_name": "Alice Liddell", "affiliations": "CERN"}
+    _user_profile = db.Column("profile", JSONType, info={"user_data": "scrub"})
+
+    # {"visibility": "public", "email_visibility": "restricted", "locale": "en", "timezone": "Europe/Zurich"}
+    _preferences = db.Column(
+        "preferences",
+        JSONType,
+        info={"user_data": "scrub", "scrub_function": scrub_preferences},
+    )
+```
+
+`preferences` before and after:
+
+```json
+{"visibility": "public", "email_visibility": "restricted", "locale": "en", "timezone": "Europe/Zurich"}
+```
+```json
+{"visibility": "public", "email_visibility": "restricted", "locale": "en"}
+```
+
+A function also covers data in lists, which fixed key paths can't. For example, a column that holds a list of contacts:
+
+```python
+def scrub_post_extra(extra):
+    """Return the extra data without the email and name of each contact.
+
+    For example:
+        {"contacts": [{"email": "alice@example.org", "name": "Alice", "role": "author"}], "language": "en"}
+        -> {"contacts": [{"role": "author"}], "language": "en"}
+    """
+    if not extra:
+        return extra
+
+    scrubbed_contacts = []
+    for contact in extra.get("contacts", []):
+        scrubbed_contact = dict(contact)
+        scrubbed_contact.pop("email", None)
+        scrubbed_contact.pop("name", None)
+        scrubbed_contacts.append(scrubbed_contact)
+
+    scrubbed = dict(extra)
+    scrubbed["contacts"] = scrubbed_contacts
+    return scrubbed
+```
+
+A function runs in Python, not in SQL. During the deletion, the user's rows of that table are read with the same `build_where()` as the delete statements, the function cleans each value, and the rows that changed are written back. This happens in the same transaction as the generated SQL, before it runs. The other scrubbed columns of the table still become NULL in the generated UPDATE.
+
+The function must give the same result when it runs twice, because a deletion that crashes is run again (see [Running the deletion](#running-the-deletion)).
+
+At startup the check fails if `scrub_function` is not a function, or if the column is not labelled `scrub`.
 
 *Edge case to consider*: guest user requests without `clean-access-request-tokens` set.
 
@@ -187,6 +304,7 @@ def classify(column, user_linked_tables):
 @event.listens_for(Mapper, "after_configured")
 def check_user_data():
     """Report every table or column linked to the user that has no label."""
+    copy_model_policies_to_tables(db.Model.registry.mappers)   # __user_data__ -> table.info
     user_linked_tables = find_user_linked_tables(db.metadata)
     errors = check_all_user_data(db.metadata, user_linked_tables)
     if errors:
@@ -242,19 +360,15 @@ def register(registry):
     registry.register_index("users", table="accounts_user", reindex=reindex_users)
 ```
 
-When a user is deleted:
+When a user is deleted, their documents are cleaned twice, around the SQL (see [Running the deletion](#running-the-deletion)):
 
-1. Before the SQL runs, collect the ids of every row the deletion will touch. Deleted rows can't be found afterwards. The SELECTs use the same `build_where()` as the delete statements. For example: `{"accounts_user": [42], "communities_members": [7, 9]}`.
-2. Run the SQL and commit.
-3. For each table, find the indexes built from it, and fix their documents:
+1. Before the SQL: the documents of every row the deletion will touch are deleted.
+2. After the SQL: for each table, the indexes built from it are made to match the database again:
 
 | The row after the SQL | Its document |
 |---|---|
 | Anonymized (still there) | Reindexed. The new document has no scrubbed data. |
-| Deleted | Deleted. |
-
-![](0115/opensearch-deletion-flow.png)
-
+| Deleted | Stays deleted. |
 
 For example, the `users` document before and after:
 
@@ -265,9 +379,7 @@ For example, the `users` document before and after:
 {"id": "42", "username": null, "email": null, "profile": {}}
 ```
 
-Failed reindexing is retried by a Celery task.
-
-A few indexes are written directly, with no table behind them: audit logs, job logs and stats events. They declare a policy in their mapping instead (see [Checks](#Checks), problems 2 and 3). Audit logs have their own section below.
+A few indexes are written directly, with no table behind them: audit logs, job logs and stats events. They declare a policy in their mapping instead (see [Checks](#checks), problem 2). Audit logs have their own section below.
 
 ### Audit logs
 
@@ -356,15 +468,120 @@ Other packages add their own logs by subclassing `AuditLogAction` and registerin
 
 > [invenio-audit-logs#31](https://github.com/inveniosoftware/invenio-audit-logs/pull/31) adds a retention for audit logs. It can be configured: `AUDIT_LOGS_RETENTION_DEFAULT` sets the months for every action (13 by default), and `AUDIT_LOGS_RETENTION` sets it per action, for example `{"user.login": 2, "user.block": KEEP_FOREVER}`. Even a short retention doesn't replace this step, because a deletion request has to be handled within weeks, and some actions can be kept forever.
 
+### Running the deletion
+
+A deletion touches Postgres and OpenSearch, and the two can't share a transaction. If the worker crashes after the database commit but before the search documents are fixed, personal data stays in OpenSearch, and nothing remembers which documents to clean. To avoid this "limbo" state:
+
+- Everything the deletion needs is saved before anything changes, so it can be run again.
+- OpenSearch is cleaned before the database.
+- Each step saves how far the deletion got.
+
+A new table in `invenio-accounts`, `accounts_user_deletion`, holds one row per deletion:
+
+| Column | Example | What it holds |
+|---|---|---|
+| `id` | `1` | |
+| `user_id` | `42` | FK to `accounts_user`. The account row stays (anonymized), so the FK keeps working. |
+| `state` | `"search_cleaned"` | The last step that finished: `requested`, `collected`, `search_cleaned`, `db_deleted` or `done`. |
+| `row_ids` | `{"accounts_user": [42], "communities_members": [7, 9]}` | The ids of every row the deletion touches, by table. |
+| `attempts` | `1` | Failed attempts so far. |
+| `last_error` | `"OperationalError in delete_from_database"` | Only the error type and the step. The full message can hold personal data, for example the email in a unique constraint error. |
+| `created`, `updated` | | |
+
+The table only holds ids, and its rows stay once the deletion is done. Its own policy is `anonymize`, with every column other than `user_id` labelled `keep`.
+
+The steps:
+
+1. **Collect.** Find the ids of every row the deletion will touch, and save them in `row_ids`. Deleted rows can't be found afterwards. The SELECTs use the same `build_where()` as the delete statements.
+2. **Clean search.** Delete the documents of every row in `row_ids`, and clean the indexes written directly (see [Checks](#checks), problem 2). If the next step fails, no personal data is left in OpenSearch. Anonymized rows are missing from search for a moment, until step 4 brings them back.
+3. **Delete from the database.** Run the generated SQL. The new state is saved in the same transaction, so the data and the state can't disagree.
+4. **Reindex.** Make the documents of every row in `row_ids` match the database again: rows that still exist are reindexed, and rows that are gone stay deleted. This also fixes a document that something wrote back between steps 2 and 4.
+
+Every step can run twice without harm. Deleting a document or a row that is already gone does nothing, and reindexing writes the same document again. So a retry just starts from the saved `state`.
+
+```mermaid
+flowchart TD
+    confirm["User or admin confirms"] --> blockers{"Any blocker?"}
+    blockers -->|yes| stop["Show the blockers. Nothing is deleted."]
+    blockers -->|no| requested["Save a row in accounts_user_deletion<br/>state = requested"]
+    requested --> collect["1. Collect the ids of every row the deletion touches<br/>save them in row_ids<br/>state = collected"]
+    collect --> search["2. Delete their search documents<br/>clean the direct indexes<br/>state = search_cleaned"]
+    search --> sql["3. Run the SQL<br/>state = db_deleted, in the same transaction"]
+    sql --> reindex["4. Reindex the rows that still exist<br/>state = done"]
+
+    collect -.->|fails| failed
+    search -.->|fails| failed
+    sql -.->|fails| failed
+    reindex -.->|fails| failed
+
+    failed["attempts + 1, last_error saved<br/>state stays at the last finished step"] --> attempts{"attempts < max?"}
+    attempts -->|yes| retry["Retry later, from the saved state"]
+    attempts -->|no| admin["Shown to admins as failed"]
+    admin --> admin_retry["Admin clicks Retry: attempts = 0"]
+    retry --> resume(("Resume"))
+    admin_retry --> resume
+    resume -.->|"state = requested"| collect
+    resume -.->|"state = collected"| search
+    resume -.->|"state = search_cleaned"| sql
+    resume -.->|"state = db_deleted"| reindex
+```
+
+Retries come from two places:
+
+- **The Celery task** retries itself when a step raises an error, with a growing delay between attempts.
+- **A periodic Celery beat task**, `retry_unfinished_user_deletions`, runs every hour. It picks deletions that are not `done`, have attempts left, and were not updated in the last hour. This covers a worker that died without raising an error, which Celery can't retry. Each row is locked with `SELECT ... FOR UPDATE SKIP LOCKED`, so two workers never run the same deletion.
+
+After `ACCOUNTS_USER_DELETION_MAX_ATTEMPTS` failed attempts (5 by default), the deletion stops and waits for an admin. The admin users page lists these deletions with their `last_error`, and a "Retry" button sets `attempts` back to 0 and starts the task again.
+
+If the user asks again while a deletion is not done, they get the deletion that already exists, not a second one.
+
+The full code is in the PoC ([`deletion.py`](https://github.com/ciurana-life/user-deletion-poc/blob/opensearch/poc/user_data/deletion.py), [`models.py`](https://github.com/ciurana-life/user-deletion-poc/blob/opensearch/poc/user_data/models.py)).
+
 ### Checks
 
 There are some scenarios where a developer might add new fields with user data and the startup check would not see them. Here they are, with a proposed solution for each.
 
 1. **Problem**: A developer adds a new table that stores personal data without a FK to the user. They copy data from an existing table, or get a new kind of data from a form.
-    - Solution: Every table has to set `__table_args__ = {"info": {"user_data": <value>}}`, `none` included. The check fails if it is missing. This makes the developer think about it once per table.
+    - Solution: Every table has to set `__user_data__ = <value>` on its model, `none` included. The check fails if it is missing. This makes the developer think about it once per table.
 
 2. **Problem**: An OpenSearch index with no table behind it. The same problem as before, but in OpenSearch.
-    - Solution: Every such index declares its policy in its mapping, the same way tables do with `__table_args__`: `"mappings": {"_meta": {"user_data": <value>}}`. Indexes built from a table use `register_index()` instead.
+    - Solution: Every such index declares its policy in its mapping `_meta`, the same way tables do with `__user_data__`. Indexes built from a table use `register_index()` instead.
+
+    `_meta` also says how to find the user's documents (`user_field`), and, for `anonymize`, which fields to remove (`scrub_fields`). Every other field stays. For example, an index of login events:
+
+    ```json
+    {
+      "mappings": {
+        "_meta": {
+          "user_data": "anonymize",
+          "user_field": "user.id",
+          "scrub_fields": ["user.email", "ip"]
+        },
+        "properties": {
+          "@timestamp": {"type": "date"},
+          "user": {"properties": {"id": {"type": "keyword"}, "email": {"type": "keyword"}}},
+          "ip": {"type": "ip"}
+        }
+      }
+    }
+    ```
+
+    | `_meta.user_data` | What step 2 of the deletion does |
+    |---|---|
+    | `none` | Nothing. |
+    | `delete` | `delete_by_query` on `user_field`. |
+    | `anonymize` | `update_by_query` on `user_field`, with a script that removes each of `scrub_fields`. |
+
+    A document before and after:
+
+    ```json
+    {"@timestamp": "2026-12-01T09:00:00Z", "user": {"id": "42", "email": "alice@example.org"}, "ip": "192.0.2.10"}
+    ```
+    ```json
+    {"@timestamp": "2026-12-01T09:00:00Z", "user": {"id": "42"}}
+    ```
+
+    At startup, every registered direct index is checked: `user_data` must be set, `user_field` is needed by `delete` and `anonymize`, and `scrub_fields` by `anonymize`. The PoC runs this on a demo login events index ([`direct_indexes.py`](https://github.com/ciurana-life/user-deletion-poc/blob/opensearch/search/direct_indexes.py)).
 
 ### Personal data download
 The user will have 3 places where he can request all his personal data, as shown in [How the proposed changes look for the user and the admin](#how-the-proposed-changes-look-for-the-user-and-the-admin).:
@@ -391,7 +608,7 @@ Since the personal data might be fast to download the better option might be to 
 
 <details>
 <summary><-- CLICK THIS ARROW - More elaborated proposal if we find that the user download can take some time to process:</summary>
-To prevent this from happening a new table will be created to store the state of what action is ongoing.
+To prevent this from happening, the state of the ongoing action is stored in a table. This can be the `accounts_user_deletion` table from [Running the deletion](#running-the-deletion), with the download states added.
 
 Example just delete:
 ```mermaid
@@ -439,6 +656,7 @@ New variables:
 | `ACCOUNTS_USER_DELETION_EXCLUDED_ROLES` | `[]` | Users with one of these roles can't delete their own account. Wins over the allowed list. |
 | `ACCOUNTS_USER_DELETION_ALLOWED_USERS_FUNC` | `None` | Import path of a function that gets the user and returns `True` or `False`. For rules that roles can't express. It runs after the role checks. |
 | `ACCOUNTS_USER_DELETION_LINK_MAX_AGE` | `86400` | Seconds the link in the confirmation email stays valid (24 hours). |
+| `ACCOUNTS_USER_DELETION_MAX_ATTEMPTS` | `5` | Failed attempts before a deletion stops and waits for an admin to retry it. See [Running the deletion](#running-the-deletion). |
 | `ACCOUNTS_USER_DATA_CHECK` | `"warn"` | `"warn"` logs unlabelled personal data at startup. `"error"` refuses to start. The default changes to `"error"` once every invenio-* module is labelled. |
 | `RDM_USER_DELETION_RECORD_AGE_DAYS` | `30` | Blocks deletion when the user owns a published record older than this. Younger records are tombstoned with the account. `None` turns the blocker off, so every record is tombstoned. |
 | `COMMUNITIES_USER_DELETION_BLOCK_SOLE_OWNER` | `True` | Blocks deletion when the user is the only owner of a community. |
@@ -499,7 +717,7 @@ Optional, decided by each instance manager:
 
 Once, when the RFC is implemented:
 
-1. Add a policy to every table: `__table_args__ = {"info": {"user_data": "none" | "anonymize" | "delete"}}`.
+1. Add a policy to every table: `__user_data__ = "none" | "anonymize" | "delete"` on its model.
 2. In `anonymize` and `delete` tables, label the columns that the defaults don't cover (`scrub` or `keep`).
 3. Run the tests. The startup check lists anything still missing.
 
@@ -510,10 +728,11 @@ On every later PR, the PR template has a checkbox: "I labelled any personal data
 | A new table | Give it a policy. |
 | A column in an `anonymize` or `delete` table | Label it, unless it is a FK to the user or one of the default columns. |
 | A column that copies a user value (email, username) | Label it `scrub` with `copy_of`. |
-| A field in a JSON column | Label it in the marshmallow schema or the JSONSchema. |
+| A JSON column | Label the whole column. If only part of it is personal, give it a `scrub_function`. |
 | An index built from a table | Register it with `register_index()` in your `user_data.py`. |
-| A direct write to OpenSearch | Avoid it. If you must, declare the index policy in `_meta` and ask to be added to the allowed list. |
+| A direct write to OpenSearch | Avoid it. If you must, declare the index policy in `_meta` (with `user_field` and `scrub_fields`), and ask to be added to the allowed list. |
 | An audit log action | Label every field of its `metadata_schema`. |
+| Data that other users depend on (for example an OAuth application) | Register a blocker, so the owner deals with it before the account goes. |
 
 ### Where the code lives
 
@@ -523,15 +742,19 @@ The core is one new package in `invenio-accounts`, since the main user model liv
 invenio_accounts/
 └── user_data/
     ├── __init__.py     # Public API. Re-exports the functions below.
-    ├── labels.py       # LABELS, POLICIES, DEFAULTS, classify(), get_table_policy()
-    ├── prevention.py   # find_user_linked_tables(), check_all_user_data()
+    ├── labels.py       # LABELS, POLICIES, DEFAULTS, classify(), get_table_policy(),
+    │                   # copy_model_policies_to_tables(), get_scrub_function()
+    ├── prevention.py   # find_user_linked_tables(), check_all_user_data(), check_scrub_function()
     ├── policy.py       # build_policy_strategy(), build_where(),
-    │                   # build_delete_statements()
+    │                   # build_delete_statements(), build_function_scrubs()
     ├── registry.py     # register_external_delete(), register_index(),
-    │                   # register_blocker(), register_after_delete()
+    │                   # register_direct_index(), register_blocker(),
+    │                   # register_before_delete(), register_after_delete()
+    ├── models.py       # UserDeletion: the accounts_user_deletion table.
     ├── events.py       # The after_configured hook: runs the checks, builds the plan.
-    ├── api.py          # get_blockers(), delete_user_data()
-    └── tasks.py        # Celery task: runs the deletion, then the after-delete hooks.
+    ├── api.py          # get_blockers(), request_user_deletion(), run_user_deletion()
+    └── tasks.py        # Celery tasks: run one deletion with retries, and the beat task
+                        # retry_unfinished_user_deletions.
 ```
 
 Modules that need more than column labels (blockers, reindexing, audit logs) add one file, `user_data.py`, and register it with the `invenio_accounts.user_data` entry point. This way `invenio-accounts` never imports them. It runs whatever is registered.
@@ -556,15 +779,17 @@ Where the rest of the changes go:
 |---|---|---|
 | invenio-accounts | `invenio_accounts/user_data/` | The package above. |
 | invenio-accounts | `invenio_accounts/models.py` | Labels on its own tables. |
+| invenio-accounts | `invenio_accounts/alembic/` | Migration that creates `accounts_user_deletion`. |
 | invenio-accounts | `invenio_accounts/config.py` | The `ACCOUNTS_USER_DELETION_*` and `ACCOUNTS_USER_DATA_CHECK` variables. |
 | invenio-users-resources | `services/users/service.py` | `deletion_summary()`, `request_deletion()`, `confirm_deletion()`, and `delete()` for admins. |
 | invenio-users-resources | `resources/users/config.py` | The new routes, next to `block` and `restore`. |
 | invenio-users-resources | `services/permissions.py` | `can_delete_own_account` and `can_delete`. |
 | invenio-users-resources | `user_data.py` | Reindex of the `users` index after deletion. |
 | invenio-userprofiles | `invenio_userprofiles/settings/profile.html` (template) | The "Danger zone". |
-| invenio-app-rdm | `administration/users/users.py` | The "Delete" action, next to "Block" and "Restore". |
+| invenio-app-rdm | `administration/users/users.py` | The "Delete" action, next to "Block" and "Restore". The list of deletions that stopped, with a "Retry" button. |
 | invenio-rdm-records | `user_data.py` | Blocker for published records older than `RDM_USER_DELETION_RECORD_AGE_DAYS`. Tombstones the younger ones. |
 | invenio-communities | `user_data.py` | Blocker for the only owner of a community. Reindex of community members. |
+| invenio-oauth2server | `models.py`, `user_data.py` | Labels. Blocker for owners of OAuth applications that other users have authorized. |
 | invenio-audit-logs | `ext.py`, `user_data.py` | Label check when actions load. Its delete statement. |
 | Every module in [Personal data in invenio-* modules](#Personal-data-in-invenio--modules) | `models.py`, schemas | Labels. |
 
@@ -574,7 +799,7 @@ Tests:
 |---|---|
 | `invenio-accounts/tests/user_data/` | Labels, checks, the generated plan and the deletion. |
 | `<module>/tests/test_user_data.py` | Each module: its labels pass the check, its blockers and hooks work. |
-| `invenio-app-rdm/tests/user_data/test_direct_writes.py` | The scan for direct OpenSearch writes ([Checks](#checks), problem 3). |
+| `invenio-app-rdm/tests/user_data/test_direct_writes.py` | The scan for direct OpenSearch writes ([Checks](#checks), problem 2). |
 | `invenio-app-rdm/tests/user_data/plan.snapshot.sql` | The generated plan, committed. A PR that changes what deletion does shows it in the diff. |
 
 The whole flow (Postgres, OpenSearch and audit logs together) runs in the PoC: https://github.com/ciurana-life/user-deletion-poc/tree/opensearch _AI disclaimer: The OpenSearch/audit log code was completely generated by AI_
@@ -589,7 +814,7 @@ The places we found in invenio-* modules (and the libraries they use) that store
 | invenio-users-resources | OpenSearch: `users`, `domains` | copies of the account fields | Reindex after deletion. |
 | invenio-communities | OpenSearch: `communitymembers-members`, `communitymembers-archivedinvitations` | copies of email, username, full name, affiliations | Reindex after deletion. Sole owner blocker. |
 | invenio-requests | Postgres: `request_events.json`. OpenSearch: `requests`, `requestevents` | email of guests in `created_by`, email and full name in the payload | JSON labels. Reindex after deletion. |
-| invenio-rdm-records | Postgres: `rdm_records_access_request_tokens`, `rdm_records_secret_links`, access request payloads, creators and contributors in records and drafts, tombstone citation. OpenSearch: stats events | email, name, affiliations, external ids, IP, session id, user agent | Labels and JSONSchema labels. 8 audit log actions labelled. Record age blocker. |
+| invenio-rdm-records | Postgres: `rdm_records_access_request_tokens`, `rdm_records_secret_links`, access request payloads, creators and contributors in records and drafts, tombstone citation. OpenSearch: stats events | email, name, affiliations, external ids, IP, session id, user agent | Labels, and scrub functions for JSON columns where needed. 8 audit log actions labelled. Record age blocker. |
 | invenio-drafts-resources | Postgres: `audit_logs_metadata.json` (5 audit log actions) | IP, session id | Labels on `metadata_schema`. |
 | invenio-audit-logs | Postgres: `audit_logs_metadata`. OpenSearch: `auditlog` | email, username, IP, session id | Label check at startup. Own delete statement. |
 | invenio-oauthclient | Postgres: `oauthclient_remoteaccount.extra_data`. Redis: session | external ids, names, email, username | `extra_data` gets one label for the whole value. Linked accounts and tokens are deleted. |
@@ -607,7 +832,7 @@ The full list, with the file and line of each place, is in [Appendix B](#Appendi
 
 ## How we teach this
 
-- A docs page on the Invenio docs site: "My model stores personal data". It explains the policies, the labels, `copy_of`, JSON labels, and how to read the startup error. The table in [What a module maintainer has to do](#what-a-module-maintainer-has-to-do) is its starting point.
+- A docs page on the Invenio docs site: "My model stores personal data". It explains the policies, the labels, `copy_of`, JSON columns and `scrub_function`, the `_meta` of direct indexes, blockers, and how to read the startup error. The table in [What a module maintainer has to do](#what-a-module-maintainer-has-to-do) is its starting point.
 - A checkbox in the PR template of every invenio-* repository: "I labelled any personal data I added", with a link to that page.
 - The error shown when data is not labelled links to that page too.
 
@@ -635,6 +860,45 @@ Other ideas that were discarded and why:
 3. Forcing a label on every column and index. A policy on every table and index is enough.
 
 4. Not using labels, and trusting that developers will update the deletion code. This is too optimistic: the project has many packages and maintainers.
+
+### Labels in one central file
+
+Instead of writing the labels next to the code (`__user_data__` and `info=` on the models, `metadata=` on the audit log fields, `_meta` on the mappings), all of them can live in one file. The PoC has this version on the [`central-spec`](https://github.com/ciurana-life/user-deletion-poc/tree/central-spec) branch, in [`user_data_spec.py`](https://github.com/ciurana-life/user-deletion-poc/blob/central-spec/user_data_spec.py):
+
+```python
+TABLE_SPEC = {
+    "posts": {
+        "policy": "anonymize",
+        "columns": {
+            "user_id": "ref",  # -> accounts_user.id
+            "title": "keep",
+            "body": "scrub",
+            "extra": "scrub",
+        },
+        "scrub_functions": {
+            "extra": scrub_post_extra,
+        },
+    },
+    ...
+}
+
+AUDIT_LOG_FIELD_SPEC = {"user.email": "scrub", "metadata.ip_address": "scrub", ...}
+
+DIRECT_INDEX_SPEC = {"login-events": {"user_data": "anonymize", "user_field": "user.id", ...}}
+```
+
+At startup the file is copied onto `table.info` and `column.info`, so the check and the generated SQL are the same code. Both branches generate the same SQL and run the same tests. The startup check also fails when an entry matches nothing in the code, for example a renamed column.
+
+Better:
+* One place shows all the personal data of the app, what happens to it, and how each table reaches the user.
+* The models don't change.
+
+Worse:
+* Adding a column means changing two files, and the label is no longer in front of the developer who adds the column.
+* One file can't hold the tables of every Invenio package. Either each package ships its own spec file and `invenio-accounts` collects them through an entry point, or the instance owns one file. In the second case, a package release that adds a column stops every instance from starting until the instance updates its file.
+* Every change that touches personal data edits the same file, so pull requests conflict more often.
+
+This RFC keeps the labels next to the code. A per-package spec file is still possible if reviewers prefer it: the check, the generated SQL and the deletion stay the same.
 
 ## Unresolved questions
 
@@ -668,7 +932,7 @@ LABELS = ("ref", "scrub", "keep")
 """Allowed column labels: ``db.Column(..., info={"user_data": <label>})``."""
 
 POLICIES = ("delete", "anonymize")
-"""Allowed table policies: ``__table_args__ = {"info": {"user_data": <policy>}}``."""
+"""Policies of tables that hold a user's data: ``__user_data__ = <policy>``."""
 
 def parents(table_or_column):
     """Return the names of the tables that a table or column points to via FKs."""
@@ -683,6 +947,34 @@ def classify(col, linked): # TODO - might be good to annotate types here -> (LAB
         return "ref"
     return DEFAULTS.get(col.key)
 
+def copy_model_policies_to_tables(mappers):
+    """Copy each model's ``__user_data__`` into its table's ``info``.
+
+    The rest of the code reads the policy from ``table.info["user_data"]``, so
+    tables made with ``db.Table`` (no model class) work the same way.
+    For example, ``class Post: __user_data__ = "anonymize"`` sets
+    ``posts.info["user_data"] = "anonymize"``.
+
+    Only the class that declares the attribute counts, not its subclasses. A
+    subclass with its own table must declare its own policy.
+    """
+    for mapper in mappers:
+        model = mapper.class_
+        declared_attributes = vars(model)
+        if "__user_data__" not in declared_attributes:
+            continue
+
+        policy = declared_attributes["__user_data__"]
+        table = mapper.local_table
+        table.info["user_data"] = policy
+
+
+def has_user_data_policy(table):
+    """Return True if the table says it holds a user's data ("delete" or "anonymize")."""
+    policy = table.info.get("user_data")
+    return policy in POLICIES
+
+
 def find_user_linked_tables(metadata):
     """Return the names of every table that leads to the user, at any depth."""
     linked = {USER_TABLE}
@@ -690,7 +982,11 @@ def find_user_linked_tables(metadata):
     while changed:
         changed = False
         for table in metadata.tables.values():
-            if table.name not in linked and (parents(table) & linked or "user_data" in table.info):
+            if table.name in linked:
+                continue
+
+            points_to_a_linked_table = bool(parents(table) & linked)
+            if points_to_a_linked_table or has_user_data_policy(table):
                 linked.add(table.name)
                 changed = True
     return linked
@@ -734,6 +1030,7 @@ def check_user_data():
     Note: it fires only once per process, so in a test run, only the first
     test that creates the app reports the error.
     """
+    copy_model_policies_to_tables(db.Model.registry.mappers)
     user_linked_tables = find_user_linked_tables(db.metadata)
 
     # Stop if data is not classified
@@ -932,9 +1229,12 @@ def build_delete_statements(strategy, metadata):
     return statements
 
 
-def delete_user_data(session, user_id):
-    """Run every delete statement for one user, in one transaction."""
-    parameters = {"target_user_id": user_id}
+def delete_from_database(session, deletion):
+    """Step 3 of a deletion: run the deletion SQL and save the new state, in one transaction.
+
+    The other steps are in ``deletion.py`` in the PoC (see "Running the deletion").
+    """
+    parameters = {"target_user_id": deletion.user_id}
 
     # External statements first: they only update their own tables (for
     # example audit logs) and don't depend on the foreign-key ones.
@@ -944,6 +1244,7 @@ def delete_user_data(session, user_id):
     for statement in DELETE_STATEMENTS:
         session.execute(statement, parameters)
 
+    deletion.state = "db_deleted"
     session.commit()
 ```
 
